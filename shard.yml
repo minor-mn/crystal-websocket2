@@ -1,0 +1,10 @@
+name: websocket2
+version: 0.0.1
+
+description: |
+  HTTP::WebSocket2: server-side HTTP::WebSocket with permessage-deflate
+  (server_no_context_takeover + client_no_context_takeover).
+
+crystal: ">= 1.10.0"
+
+license: Apache-2.0

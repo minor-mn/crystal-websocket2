@@ -1,0 +1,113 @@
+require "../web_socket2"
+
+# A handler which adds websocket functionality to an `HTTP::Server`, like
+# `HTTP::WebSocketHandler`, and enables permessage-deflate when the client
+# offers it.
+#
+# ```
+# ws_handler = HTTP::WebSocket2Handler.new do |ws, ctx|
+#   ws.on_message { |msg| ws.send msg }
+# end
+# server = HTTP::Server.new [ws_handler]
+# ```
+class HTTP::WebSocket2Handler
+  include HTTP::Handler
+
+  # The only response ever sent for an accepted permessage-deflate offer.
+  EXTENSIONS = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+  # Offer parameters that are compatible with `EXTENSIONS`.
+  ACCEPTABLE_PARAMS = {"server_no_context_takeover", "client_no_context_takeover", "client_max_window_bits"}
+
+  # Messages smaller than *compress_threshold* bytes are sent uncompressed
+  # even when permessage-deflate was negotiated.
+  def initialize(@subprotocols : Array(String)? = nil, @compress_threshold : Int32 = 0, &@proc : WebSocket2, Server::Context ->)
+  end
+
+  def call(context) : Nil
+    unless websocket_upgrade_request? context.request
+      return call_next context
+    end
+
+    response = context.response
+
+    unless context.request.method == "GET"
+      response.respond_with_status(:bad_request)
+      return
+    end
+
+    unless context.request.version == "HTTP/1.1"
+      response.respond_with_status(:bad_request)
+      return
+    end
+
+    unless context.request.headers.has_key?("Host")
+      response.respond_with_status(:bad_request)
+      return
+    end
+
+    version = context.request.headers["Sec-WebSocket-Version"]?
+    unless version == WebSocket2::Protocol::VERSION
+      response.status = :upgrade_required
+      response.headers["Sec-WebSocket-Version"] = WebSocket2::Protocol::VERSION
+      return
+    end
+
+    key = context.request.headers["Sec-WebSocket-Key"]?
+
+    unless key
+      response.respond_with_status(:bad_request)
+      return
+    end
+
+    accept_code = WebSocket2::Protocol.key_challenge(key)
+
+    response.status = :switching_protocols
+    response.headers["Upgrade"] = "websocket"
+    response.headers["Connection"] = "Upgrade"
+    response.headers["Sec-WebSocket-Accept"] = accept_code
+    if protocol = sec_websocket_protocol(context.request)
+      response.headers["Sec-WebSocket-Protocol"] = protocol
+    end
+    compress = permessage_deflate?(context.request)
+    response.headers["Sec-WebSocket-Extensions"] = EXTENSIONS if compress
+    response.upgrade do |io|
+      ws_session = WebSocket2.new(io, sync_close: false, compress: compress, compress_threshold: @compress_threshold)
+      @proc.call(ws_session, context)
+      ws_session.run
+    end
+  end
+
+  private def websocket_upgrade_request?(request)
+    return false unless upgrade = request.headers["Upgrade"]?
+    return false unless upgrade.compare("websocket", case_insensitive: true) == 0
+
+    request.headers.includes_word?("Connection", "Upgrade")
+  end
+
+  # Returns `true` if any offer in `Sec-WebSocket-Extensions` is a
+  # permessage-deflate offer that `EXTENSIONS` satisfies.
+  private def permessage_deflate?(request) : Bool
+    return false unless values = request.headers.get?("Sec-WebSocket-Extensions")
+
+    values.any? do |value|
+      value.split(',').any? do |offer|
+        params = offer.split(';').map(&.strip)
+        params.shift? == "permessage-deflate" &&
+          params.all? { |param| ACCEPTABLE_PARAMS.includes?(param.partition('=')[0].strip) }
+      end
+    end
+  end
+
+  private def sec_websocket_protocol(request)
+    return unless requested_protocols = request.headers["Sec-WebSocket-Protocol"]?
+    return unless supported_protocols = @subprotocols
+
+    requested_protocols.split(',') do |protocol|
+      protocol = protocol.strip
+      if supported_protocols.includes? protocol
+        return protocol
+      end
+    end
+  end
+end
