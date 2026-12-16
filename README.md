@@ -1,22 +1,22 @@
 # websocket2
 
-Crystal 標準の `HTTP::WebSocket` に permessage-deflate([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692))を追加した、サーバー側専用の `HTTP::WebSocket2` です。
+`HTTP::WebSocket2` is a server-side copy of Crystal's standard `HTTP::WebSocket` with permessage-deflate ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)) support.
 
-圧縮は常に `server_no_context_takeover` と `client_no_context_takeover` で動作し、メッセージごとに独立して圧縮・展開します。
+Compression always runs with `server_no_context_takeover` and `client_no_context_takeover`, so every message is compressed and decompressed on its own.
 
-## インストール
+## Installation
 
-`shard.yml` に追加して `shards install` を実行します。
+Add the dependency to your `shard.yml` and run `shards install`.
 
 ```yaml
 dependencies:
   websocket2:
-    github: <owner>/crystal-websocket2
+    github: minor-mn/crystal-websocket2
 ```
 
-## 使い方
+## Usage
 
-`HTTP::WebSocketHandler` の代わりに `HTTP::WebSocket2Handler` を使います。ブロックに渡る `HTTP::WebSocket2` の API は `HTTP::WebSocket` と同じです。
+Use `HTTP::WebSocket2Handler` in place of `HTTP::WebSocketHandler`. The `HTTP::WebSocket2` yielded to the block has the same API as `HTTP::WebSocket`.
 
 ```crystal
 require "websocket2"
@@ -40,11 +40,11 @@ server.bind_tcp("127.0.0.1", 8080)
 server.listen
 ```
 
-圧縮と展開は自動で行われるので、コールバックや `send` で扱うのは常に非圧縮のデータです。
+Compression and decompression are transparent: callbacks and `send` always deal with uncompressed data.
 
-### 圧縮の閾値
+### Compression threshold
 
-`compress_threshold` を指定すると、そのバイト数未満のメッセージは非圧縮で送信します。デフォルトは `0`(すべて圧縮)です。
+With `compress_threshold`, messages smaller than that many bytes are sent uncompressed. The default is `0` (compress everything).
 
 ```crystal
 handler = HTTP::WebSocket2Handler.new(compress_threshold: 1024) do |ws, ctx|
@@ -52,11 +52,11 @@ handler = HTTP::WebSocket2Handler.new(compress_threshold: 1024) do |ws, ctx|
 end
 ```
 
-`ws.stream` は事前にサイズが分からないため、閾値に関係なく常に圧縮します。
+`ws.stream` always compresses regardless of the threshold, since the message size isn't known upfront.
 
-### サブプロトコル
+### Subprotocols
 
-`HTTP::WebSocketHandler` と同じく、第1引数で指定します。
+As with `HTTP::WebSocketHandler`, pass them as the first argument.
 
 ```crystal
 handler = HTTP::WebSocket2Handler.new(["chat"], compress_threshold: 1024) do |ws, ctx|
@@ -64,36 +64,36 @@ handler = HTTP::WebSocket2Handler.new(["chat"], compress_threshold: 1024) do |ws
 end
 ```
 
-### 圧縮が有効かどうかの確認
+### Checking whether compression is enabled
 
 ```crystal
 handler = HTTP::WebSocket2Handler.new do |ws, ctx|
-  puts ws.compress? # permessage-deflate が成立していれば true
+  puts ws.compress? # true if permessage-deflate was negotiated
 end
 ```
 
-## 拡張の交渉
+## Extension negotiation
 
-| クライアントのオファー | サーバーの応答 |
+| Client offer | Server response |
 | --- | --- |
-| `permessage-deflate` を含む | `Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover` |
-| それ以外 | 拡張ヘッダを返さず、非圧縮の WebSocket として動作 |
+| Includes `permessage-deflate` | `Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover` |
+| Anything else | No extension header; the connection runs as a plain, uncompressed WebSocket |
 
-`server_max_window_bits` や未知のパラメータを含むオファーは受け入れません。受け入れられるオファーが一つもなければ非圧縮にフォールバックします。ブラウザが送る `client_max_window_bits` は受け入れます。
+Offers that include `server_max_window_bits` or unknown parameters are not accepted. If no offer is acceptable, the connection falls back to uncompressed. `client_max_window_bits`, which browsers send, is accepted.
 
-## 動作の詳細
+## Details
 
-- 送信用の圧縮器は接続ごとに1つ、最初の圧縮送信時に作られ、メッセージごとにリセットして使い回します。zlib の状態(約270KB)を接続が生きている間保持します。
-- 圧縮が有効な接続でも、非圧縮のメッセージ(RSV1 なし)は受信できます。
-- 展開できないデータを受信すると 1007 で、不正な RSV ビットを受信すると 1002 で接続を閉じます。
-- クライアント機能(`HTTP::WebSocket.new(uri)` 相当)はありません。
+- Each connection has one compressor for sending. It is created on the first compressed send and reset after every message, so its zlib state (about 270 KB) is kept for the lifetime of the connection.
+- Uncompressed messages (without RSV1) are still accepted on a connection with compression enabled.
+- The connection is closed with 1007 when received data can't be decompressed, and with 1002 on unexpected RSV bits.
+- There is no client (no equivalent of `HTTP::WebSocket.new(uri)`).
 
-## 開発
+## Development
 
 ```bash
 crystal spec
 ```
 
-## ライセンス
+## License
 
-Apache-2.0(Crystal 標準ライブラリの `HTTP::WebSocket` を元にしています)
+Apache-2.0 (based on `HTTP::WebSocket` from the Crystal standard library)
