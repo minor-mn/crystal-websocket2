@@ -21,7 +21,11 @@ class HTTP::WebSocket2Handler
 
   # Messages smaller than *compress_threshold* bytes are sent uncompressed
   # even when permessage-deflate was negotiated.
-  def initialize(@subprotocols : Array(String)? = nil, @compress_threshold : Int32 = 0, &@proc : WebSocket2, Server::Context ->)
+  #
+  # Received messages larger than *max_message_size* bytes, before or after
+  # decompression, close the connection with `CloseCode::MessageTooBig`.
+  def initialize(@subprotocols : Array(String)? = nil, @compress_threshold : Int32 = WebSocket2::DEFAULT_COMPRESS_THRESHOLD,
+                 @max_message_size : Int32 = WebSocket2::DEFAULT_MAX_MESSAGE_SIZE, &@proc : WebSocket2, Server::Context ->)
   end
 
   def call(context) : Nil
@@ -72,7 +76,7 @@ class HTTP::WebSocket2Handler
     compress = permessage_deflate?(context.request)
     response.headers["Sec-WebSocket-Extensions"] = EXTENSIONS if compress
     response.upgrade do |io|
-      ws_session = WebSocket2.new(io, sync_close: false, compress: compress, compress_threshold: @compress_threshold)
+      ws_session = WebSocket2.new(io, sync_close: false, compress: compress, compress_threshold: @compress_threshold, max_message_size: @max_message_size)
       @proc.call(ws_session, context)
       ws_session.run
     end
@@ -92,7 +96,7 @@ class HTTP::WebSocket2Handler
 
     values.any? do |value|
       value.split(',').any? do |offer|
-        params = offer.split(';').map(&.strip)
+        params = offer.split(';').map(&.strip.downcase).reject(&.empty?)
         params.shift? == "permessage-deflate" &&
           params.all? { |param| ACCEPTABLE_PARAMS.includes?(param.partition('=')[0].strip) }
       end

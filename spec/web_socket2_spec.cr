@@ -6,8 +6,11 @@ private alias Protocol = HTTP::WebSocket2::Protocol
 
 # Runs an echo server and yields a raw client socket after the handshake,
 # together with the handshake response.
-private def with_echo_server(extensions : String? = nil, compress_threshold = 0, &)
-  handler = HTTP::WebSocket2Handler.new(compress_threshold: compress_threshold) do |ws, _|
+#
+# Unless told otherwise the server compresses every message. Pass `nil` as
+# *compress_threshold* to use the handler's default.
+private def with_echo_server(extensions : String? = nil, compress_threshold : Int32? = 0, max_message_size = 1_048_576, &)
+  echo = ->(ws : HTTP::WebSocket2, _context : HTTP::Server::Context) do
     ws.on_message do |message|
       if message == "stream"
         ws.stream(binary: false, frame_size: 8) do |io|
@@ -18,7 +21,13 @@ private def with_echo_server(extensions : String? = nil, compress_threshold = 0,
       end
     end
     ws.on_binary { |bytes| ws.send bytes }
+    nil
   end
+  handler = if compress_threshold
+              HTTP::WebSocket2Handler.new(compress_threshold: compress_threshold, max_message_size: max_message_size, &echo)
+            else
+              HTTP::WebSocket2Handler.new(max_message_size: max_message_size, &echo)
+            end
   server = HTTP::Server.new([handler])
   address = server.bind_tcp("127.0.0.1", 0)
   spawn { server.listen }
@@ -45,7 +54,7 @@ private def with_echo_server(extensions : String? = nil, compress_threshold = 0,
 end
 
 private def client(socket, compress)
-  HTTP::WebSocket2.new(Protocol.new(socket, masked: true, compress: compress))
+  HTTP::WebSocket2.new(Protocol.new(socket, masked: true, compress: compress, compress_threshold: 0))
 end
 
 # Reads one unmasked, unfragmented server frame: {first byte, payload}.
@@ -88,6 +97,12 @@ describe HTTP::WebSocket2Handler do
 
     it "accepts an offer among other extensions" do
       with_echo_server("foo, permessage-deflate; server_max_window_bits=10, permessage-deflate; client_no_context_takeover") do |_, response|
+        response.headers["Sec-WebSocket-Extensions"].should eq(ACCEPTED)
+      end
+    end
+
+    it "ignores case and empty parameters in the offer" do
+      with_echo_server("Permessage-Deflate; Client_Max_Window_Bits; ") do |_, response|
         response.headers["Sec-WebSocket-Extensions"].should eq(ACCEPTED)
       end
     end
@@ -191,6 +206,22 @@ describe HTTP::WebSocket2Handler do
       end
     end
 
+    it "uses a threshold of 1024 bytes by default" do
+      with_echo_server("permessage-deflate", compress_threshold: nil) do |socket, _|
+        ws = client(socket, compress: true)
+
+        ws.send "a" * 1023
+        first, payload = read_frame(socket)
+        first.should eq(0x81) # FIN + TEXT
+        String.new(payload).should eq("a" * 1023)
+
+        ws.send "a" * 1024
+        first, payload = read_frame(socket)
+        first.should eq(0xc1) # FIN + RSV1 + TEXT
+        inflate(payload).should eq("a" * 1024)
+      end
+    end
+
     it "accepts uncompressed messages" do
       with_echo_server("permessage-deflate") do |socket, _|
         Protocol.new(socket, masked: true).send "plain"
@@ -258,6 +289,48 @@ describe HTTP::WebSocket2Handler do
         first, payload = read_frame(socket)
         first.should eq(0x88)
         close_code(payload).should eq(1002)
+      end
+    end
+  end
+
+  describe "max_message_size" do
+    it "accepts messages up to the limit" do
+      with_echo_server("permessage-deflate", max_message_size: 1000) do |socket, _|
+        ws = client(socket, compress: true)
+        ws.send "a" * 1000
+        ws.receive.should eq("a" * 1000)
+        ws.send Bytes.new(1000, 1_u8)
+        ws.receive.should eq(Bytes.new(1000, 1_u8))
+      end
+    end
+
+    it "closes with 1009 when a message decompresses beyond the limit" do
+      with_echo_server("permessage-deflate", max_message_size: 100_000) do |socket, _|
+        # 50 MB of zeros compress to about 50 KB.
+        client(socket, compress: true).send Bytes.new(50_000_000)
+        first, payload = read_frame(socket)
+        first.should eq(0x88)
+        close_code(payload).should eq(1009)
+      end
+    end
+
+    it "closes with 1009 on an uncompressed message beyond the limit" do
+      with_echo_server(max_message_size: 1000) do |socket, _|
+        client(socket, compress: false).send "a" * 1001
+        first, payload = read_frame(socket)
+        first.should eq(0x88)
+        close_code(payload).should eq(1009)
+      end
+    end
+
+    it "closes with 1009 when fragments add up beyond the limit" do
+      with_echo_server(max_message_size: 1000) do |socket, _|
+        protocol = Protocol.new(socket, masked: true)
+        protocol.send(Bytes.new(600), Protocol::Opcode::BINARY, Protocol::Flags::None)
+        protocol.send(Bytes.new(600), Protocol::Opcode::CONTINUATION, Protocol::Flags::None)
+        first, payload = read_frame(socket)
+        first.should eq(0x88)
+        close_code(payload).should eq(1009)
       end
     end
   end

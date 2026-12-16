@@ -44,22 +44,32 @@ Compression and decompression are transparent: callbacks and `send` always deal 
 
 ### Compression threshold
 
-With `compress_threshold`, messages smaller than that many bytes are sent uncompressed. The default is `0` (compress everything).
+Messages smaller than `compress_threshold` bytes are sent uncompressed. The default is `1024`; pass `0` to compress everything.
 
 ```crystal
-handler = HTTP::WebSocket2Handler.new(compress_threshold: 1024) do |ws, ctx|
+handler = HTTP::WebSocket2Handler.new(compress_threshold: 4096) do |ws, ctx|
   # ...
 end
 ```
 
 `ws.stream` always compresses regardless of the threshold, since the message size isn't known upfront.
 
+### Maximum message size
+
+Received text and binary messages are limited to `max_message_size` bytes (default `1_048_576`, 1 MiB). The limit applies to the payload as received and, for compressed messages, also to the decompressed size, so a small compressed message can't expand into an arbitrarily large one. A larger message closes the connection with 1009 (message too big).
+
+```crystal
+handler = HTTP::WebSocket2Handler.new(max_message_size: 16 * 1024 * 1024) do |ws, ctx|
+  # ...
+end
+```
+
 ### Subprotocols
 
 As with `HTTP::WebSocketHandler`, pass them as the first argument.
 
 ```crystal
-handler = HTTP::WebSocket2Handler.new(["chat"], compress_threshold: 1024) do |ws, ctx|
+handler = HTTP::WebSocket2Handler.new(["chat"], compress_threshold: 4096) do |ws, ctx|
   # ...
 end
 ```
@@ -83,7 +93,7 @@ Offers that include `server_max_window_bits` or unknown parameters are not accep
 
 ## Details
 
-- Each connection has one compressor for sending. It is created on the first compressed send and reset after every message, so its zlib state (about 270 KB) is kept for the lifetime of the connection.
+- Compressors for sending are not tied to a connection. They are borrowed from a shared pool for one message, then reset and returned, so the zlib state (about 270 KB each) is only needed for messages being compressed at the same time, not per connection.
 - Uncompressed messages (without RSV1) are still accepted on a connection with compression enabled.
 - The connection is closed with 1007 when received data can't be decompressed, and with 1002 on unexpected RSV bits.
 - There is no client (no equivalent of `HTTP::WebSocket.new(uri)`).

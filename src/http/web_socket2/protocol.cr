@@ -47,9 +47,7 @@ class HTTP::WebSocket2::Protocol
   # `#stream` always compresses, since the message size isn't known upfront.
   property compress_threshold : Int32
 
-  @deflater : Deflater?
-
-  def initialize(@io : IO, masked = false, @sync_close = true, @protocol : String? = nil, @compress : Bool = false, @compress_threshold : Int32 = 0)
+  def initialize(@io : IO, masked = false, @sync_close = true, @protocol : String? = nil, @compress : Bool = false, @compress_threshold : Int32 = DEFAULT_COMPRESS_THRESHOLD)
     @header = uninitialized UInt8[2]
     @mask = uninitialized UInt8[4]
     @mask_offset = 0
@@ -111,20 +109,32 @@ class HTTP::WebSocket2::Protocol
   # `00 00 ff ff` tail of a sync flush can be dropped (RFC 7692, section 7.2.1).
   private class TailHoldIO < IO
     def initialize(@io : IO)
-      @held = Bytes.empty
+      @held = uninitialized UInt8[4]
+      @held_size = 0
       @discard = false
     end
 
     def write(slice : Bytes) : Nil
       return if @discard || slice.empty?
 
-      data = Bytes.new(@held.size + slice.size)
-      @held.copy_to(data)
-      slice.copy_to(data + @held.size)
-
-      keep = Math.min(DEFLATE_TAIL.size, data.size)
-      @io.write(data[0, data.size - keep])
-      @held = data[data.size - keep, keep]
+      held = @held.to_slice
+      if slice.size >= held.size
+        # The new tail comes entirely from *slice*.
+        @io.write(held[0, @held_size])
+        @io.write(slice[0, slice.size - held.size])
+        slice[slice.size - held.size, held.size].copy_to(held)
+        @held_size = held.size
+      else
+        # Make room for *slice* by forwarding the oldest held bytes.
+        overflow = @held_size + slice.size - held.size
+        if overflow > 0
+          @io.write(held[0, overflow])
+          held[overflow, @held_size - overflow].move_to(held)
+          @held_size -= overflow
+        end
+        slice.copy_to(held + @held_size)
+        @held_size += slice.size
+      end
     end
 
     def read(slice : Bytes) : NoReturn
@@ -136,12 +146,35 @@ class HTTP::WebSocket2::Protocol
     end
   end
 
-  # Raw DEFLATE compressor writing to `#output`. It is kept for the lifetime
-  # of the connection and reset after each message (no context takeover).
-  private class Deflater < IO
-    property output : IO
+  # Raw DEFLATE compressor writing to its output.
+  #
+  # Since no context is kept between messages, compressors aren't tied to a
+  # connection: they are borrowed from a shared pool for the duration of one
+  # message, then reset and returned.
+  private class Deflater
+    @@pool = [] of Deflater
+    @@mutex = Mutex.new
 
-    def initialize(@output : IO)
+    @output : IO?
+
+    # Borrows a compressor that writes to *output*.
+    def self.checkout(output : IO) : Deflater
+      deflater = @@mutex.synchronize { @@pool.pop? } || new
+      deflater.output = output
+      deflater
+    end
+
+    protected setter output
+
+    # Drops the compression context and returns the compressor to the pool.
+    def release : Nil
+      @output = nil
+      ret = LibZ.deflateReset(pointerof(@stream))
+      raise Compress::Deflate::Error.new(ret, @stream) unless ret.ok?
+      @@mutex.synchronize { @@pool << self }
+    end
+
+    def initialize
       @buf = uninitialized UInt8[8192] # output buffer used by zlib
       @stream = LibZ::ZStream.new
       @stream.zalloc = LibZ::AllocFunc.new { |opaque, items, size| GC.malloc(items * size) }
@@ -160,11 +193,7 @@ class HTTP::WebSocket2::Protocol
       consume_output LibZ::Flush::NO_FLUSH
     end
 
-    def read(slice : Bytes) : NoReturn
-      raise "This IO is write-only"
-    end
-
-    # Ends the message: everything written so far is flushed to `#output`,
+    # Ends the message: everything written so far is flushed to the output,
     # followed by the `00 00 ff ff` tail.
     def sync_flush : Nil
       @stream.avail_in = 0
@@ -172,29 +201,36 @@ class HTTP::WebSocket2::Protocol
       consume_output LibZ::Flush::SYNC_FLUSH
     end
 
-    # Drops the compression context so the next message starts fresh.
-    def reset : Nil
-      ret = LibZ.deflateReset(pointerof(@stream))
-      raise Compress::Deflate::Error.new(ret, @stream) unless ret.ok?
-    end
-
     private def consume_output(flush)
       loop do
         @stream.next_out = @buf.to_unsafe
         @stream.avail_out = @buf.size.to_u32
         LibZ.deflate(pointerof(@stream), flush) # no bad return value
-        @output.write(@buf.to_slice[0, @buf.size - @stream.avail_out])
+        @output.try &.write(@buf.to_slice[0, @buf.size - @stream.avail_out])
         break if @stream.avail_out != 0
       end
     end
   end
 
-  private def deflater(output : IO) : Deflater
-    if deflater = @deflater
-      deflater.output = output
-      deflater
-    else
-      @deflater = Deflater.new(output)
+  # The `IO` yielded by `#stream` on a compressed connection. It stops
+  # accepting writes once the message is complete, as the compressor it wraps
+  # goes back to the pool.
+  private class DeflateStreamIO < IO
+    def initialize(@deflater : Deflater)
+      @closed = false
+    end
+
+    def write(slice : Bytes) : Nil
+      raise IO::Error.new("Closed stream") if @closed
+      @deflater.write(slice)
+    end
+
+    def read(slice : Bytes) : NoReturn
+      raise "This IO is write-only"
+    end
+
+    def close : Nil
+      @closed = true
     end
   end
 
@@ -220,13 +256,13 @@ class HTTP::WebSocket2::Protocol
   # Compresses one message with a fresh context (no context takeover).
   private def deflate(data : Bytes) : Bytes
     io = IO::Memory.new
-    deflater = deflater(io)
+    deflater = Deflater.checkout(io)
     begin
       deflater.write(data)
       deflater.sync_flush
       io.to_slice[0, io.size - DEFLATE_TAIL.size]
     ensure
-      deflater.reset
+      deflater.release
     end
   end
 
@@ -234,13 +270,15 @@ class HTTP::WebSocket2::Protocol
     stream_io = StreamIO.new(self, binary, frame_size, rsv1: @compress)
     if @compress
       tail = TailHoldIO.new(stream_io)
-      deflater = deflater(tail)
+      deflater = Deflater.checkout(tail)
+      deflate_io = DeflateStreamIO.new(deflater)
       begin
-        yield deflater
+        yield deflate_io
         deflater.sync_flush
       ensure
+        deflate_io.close
         tail.discard
-        deflater.reset
+        deflater.release
       end
     else
       yield stream_io

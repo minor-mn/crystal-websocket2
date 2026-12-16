@@ -10,17 +10,26 @@ require "compress/deflate"
 class HTTP::WebSocket2
   alias CloseCode = HTTP::WebSocket::CloseCode
 
+  DEFAULT_COMPRESS_THRESHOLD =      1024
+  DEFAULT_MAX_MESSAGE_SIZE   = 1_048_576
+
   getter? closed = false
+
+  # Largest text or binary message accepted, in bytes. The limit applies to
+  # the payload as received and, for compressed messages, also to the
+  # decompressed size. A larger message closes the connection with
+  # `CloseCode::MessageTooBig`.
+  property max_message_size : Int32
 
   @current_message_opcode : Protocol::Opcode? = nil
 
   # :nodoc:
-  def initialize(io : IO, sync_close = true, compress = false, compress_threshold = 0)
-    initialize(Protocol.new(io, sync_close: sync_close, compress: compress, compress_threshold: compress_threshold))
+  def initialize(io : IO, sync_close = true, compress = false, compress_threshold = DEFAULT_COMPRESS_THRESHOLD, max_message_size = DEFAULT_MAX_MESSAGE_SIZE)
+    initialize(Protocol.new(io, sync_close: sync_close, compress: compress, compress_threshold: compress_threshold), max_message_size)
   end
 
   # :nodoc:
-  def initialize(@ws : Protocol)
+  def initialize(@ws : Protocol, @max_message_size : Int32 = DEFAULT_MAX_MESSAGE_SIZE)
     @buffer = Bytes.new(4096)
     @current_message = IO::Memory.new
   end
@@ -186,10 +195,11 @@ class HTTP::WebSocket2
           return nil
         end
 
-        @current_message.write @buffer[0, info.size]
+        return nil unless append_payload(info.size)
         if info.final
-          unless bytes = message_payload(info.compressed)
-            close CloseCode::InvalidFramePayloadData
+          bytes = message_payload(info.compressed)
+          if bytes.is_a?(CloseCode)
+            close bytes
             return nil
           end
           message = String.new(bytes)
@@ -206,10 +216,11 @@ class HTTP::WebSocket2
           return nil
         end
 
-        @current_message.write @buffer[0, info.size]
+        return nil unless append_payload(info.size)
         if info.final
-          unless slice = message_payload(info.compressed)
-            close CloseCode::InvalidFramePayloadData
+          slice = message_payload(info.compressed)
+          if slice.is_a?(CloseCode)
+            close slice
             return nil
           end
           @on_binary.try &.call(slice)
@@ -268,17 +279,42 @@ class HTTP::WebSocket2
   # the sender removed, followed by an empty final block to end the stream.
   private INFLATE_TAIL = Bytes[0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff]
 
-  # Returns the payload of the completed message, or `nil` if it can't be
-  # decompressed.
-  private def message_payload(compressed : Bool) : Bytes?
+  # Appends the received part of a data message to the current message.
+  # Closes the connection and returns `false` if the message gets too big.
+  private def append_payload(size : Int32) : Bool
+    if @current_message.size + size > @max_message_size
+      @current_message.clear
+      close CloseCode::MessageTooBig
+      return false
+    end
+
+    @current_message.write @buffer[0, size]
+    true
+  end
+
+  # Returns the payload of the completed message, or the code to close the
+  # connection with if it can't be decompressed or decompresses to more than
+  # `max_message_size`.
+  private def message_payload(compressed : Bool) : Bytes | CloseCode
     return @current_message.to_slice.clone unless compressed
 
     @current_message.write INFLATE_TAIL
     @current_message.rewind
-    Compress::Deflate::Reader.open(@current_message, &.getb_to_end)
+    payload = IO::Memory.new
+    Compress::Deflate::Reader.open(@current_message) do |reader|
+      chunk = uninitialized UInt8[4096]
+      while (read = reader.read(chunk.to_slice)) > 0
+        if payload.size + read > @max_message_size
+          @current_message.clear
+          return CloseCode::MessageTooBig
+        end
+        payload.write chunk.to_slice[0, read]
+      end
+    end
+    payload.to_slice
   rescue Compress::Deflate::Error | IO::Error
     @current_message.clear
-    nil
+    CloseCode::InvalidFramePayloadData
   end
 
   private def do_close(code, message)
