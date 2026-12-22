@@ -1,3 +1,8 @@
+# Modified copy of `http/web_socket.cr` from the Crystal standard library,
+# Copyright Manas Technology Solutions, licensed under Apache-2.0 (see LICENSE
+# and NOTICE.md). Changes: permessage-deflate, message size limit, stricter
+# message validation, no client.
+
 require "http/server"
 require "http/web_socket"
 require "compress/deflate"
@@ -20,8 +25,6 @@ class HTTP::WebSocket2
   # decompressed size. A larger message closes the connection with
   # `CloseCode::MessageTooBig`.
   property max_message_size : Int32
-
-  @current_message_opcode : Protocol::Opcode? = nil
 
   # :nodoc:
   def initialize(io : IO, sync_close = true, compress = false, compress_threshold = DEFAULT_COMPRESS_THRESHOLD, max_message_size = DEFAULT_MAX_MESSAGE_SIZE)
@@ -57,7 +60,9 @@ class HTTP::WebSocket2
   def on_binary(&@on_binary : Bytes ->) : Proc(Bytes, Nil)
   end
 
-  # Called when the connection is closed by the other party.
+  # Called when the connection is closed by the other party, or by this side
+  # because of invalid or too big incoming data. In the latter case the code is
+  # the one sent to the other party.
   def on_close(&@on_close : CloseCode, String ->) : Proc(CloseCode, String, Nil)
   end
 
@@ -93,6 +98,9 @@ class HTTP::WebSocket2
   # with respect to given `frame_size`.
   # When the io is closed, current data in the buffer is sent in a FIN frame.
   # The io is closed when the block returns.
+  # If the block is left early (for example by an exception) after a part of
+  # the message was sent, the message can't be completed anymore, so the
+  # connection is closed with `CloseCode::InternalServerError`.
   #
   # The method accepts a block with an `io` argument.
   # The io object can call on `IO#write` method.
@@ -114,6 +122,8 @@ class HTTP::WebSocket2
     @ws.stream(binary: binary, frame_size: frame_size) do |io|
       yield io
     end
+  ensure
+    abort_connection if @ws.unfinished_message?
   end
 
   # Sends a close frame, and closes the connection.
@@ -170,86 +180,46 @@ class HTTP::WebSocket2
     loop do
       begin
         info = @ws.receive(@buffer)
+      rescue ex : Protocol::Error
+        fail ex.code
+        return nil
       rescue
         @on_close.try &.call(CloseCode::AbnormalClosure, "")
         @closed = true
         break
       end
 
+      # `Protocol#receive` ensures that control frames are complete and that
+      # the frames of a message aren't mixed with those of another one.
       case info.opcode
       in .ping?
-        unless info.final
-          close CloseCode::ProtocolError
-          return nil
-        end
         do_ping(String.new(@buffer[0, info.size]))
       in .pong?
-        unless info.final
-          close CloseCode::ProtocolError
-          return nil
-        end
         @on_pong.try &.call(String.new(@buffer[0, info.size]))
       in .text?
-        unless @current_message_opcode.in?(nil, info.opcode)
-          close CloseCode::ProtocolError
-          return nil
-        end
-
         return nil unless append_payload(info.size)
         if info.final
-          bytes = message_payload(info.compressed)
-          if bytes.is_a?(CloseCode)
-            close bytes
+          return nil unless bytes = complete_message(info.compressed)
+          message = String.new(bytes)
+          unless message.valid_encoding?
+            fail CloseCode::InvalidFramePayloadData
             return nil
           end
-          message = String.new(bytes)
           @on_message.try &.call(message)
-          @current_message.clear
-          @current_message_opcode = nil
           return message
-        else
-          @current_message_opcode = info.opcode
         end
       in .binary?
-        unless @current_message_opcode.in?(nil, info.opcode)
-          close CloseCode::ProtocolError
-          return nil
-        end
-
         return nil unless append_payload(info.size)
         if info.final
-          slice = message_payload(info.compressed)
-          if slice.is_a?(CloseCode)
-            close slice
-            return nil
-          end
+          return nil unless slice = complete_message(info.compressed)
           @on_binary.try &.call(slice)
-          @current_message.clear
-          @current_message_opcode = nil
           return slice
-        else
-          @current_message_opcode = info.opcode
         end
       in .close?
-        @current_message.write @buffer[0, info.size]
-        if info.final
-          @current_message.rewind
-
-          if @current_message.size >= 2
-            code = @current_message.read_bytes(UInt16, IO::ByteFormat::NetworkEndian).to_i
-            code = CloseCode.new(code)
-          else
-            code = CloseCode::NoStatusReceived
-          end
-          message = @current_message.gets_to_end
-
-          do_close(code, message)
-
-          @current_message.clear
-          return nil
-        end
+        receive_close(@buffer[0, info.size])
+        return nil
       in .continuation?
-        # TODO: (asterite) I think this is good, but this case wasn't originally handled
+        # Never returned: continuation frames have the opcode of their message.
       end
     end
   end
@@ -283,8 +253,7 @@ class HTTP::WebSocket2
   # Closes the connection and returns `false` if the message gets too big.
   private def append_payload(size : Int32) : Bool
     if @current_message.size + size > @max_message_size
-      @current_message.clear
-      close CloseCode::MessageTooBig
+      fail CloseCode::MessageTooBig
       return false
     end
 
@@ -292,29 +261,63 @@ class HTTP::WebSocket2
     true
   end
 
-  # Returns the payload of the completed message, or the code to close the
-  # connection with if it can't be decompressed or decompresses to more than
-  # `max_message_size`.
-  private def message_payload(compressed : Bool) : Bytes | CloseCode
-    return @current_message.to_slice.clone unless compressed
+  # Returns the payload of the completed message and gets ready for the next
+  # one. Closes the connection and returns `nil` if the payload can't be
+  # decompressed or decompresses to more than `max_message_size`.
+  private def complete_message(compressed : Bool) : Bytes?
+    payload = compressed ? inflate_message : @current_message.to_slice.clone
+    if payload.is_a?(CloseCode)
+      fail payload
+      return nil
+    end
 
+    @current_message.clear
+    payload
+  end
+
+  private def inflate_message : Bytes | CloseCode
     @current_message.write INFLATE_TAIL
     @current_message.rewind
     payload = IO::Memory.new
     Compress::Deflate::Reader.open(@current_message) do |reader|
       chunk = uninitialized UInt8[4096]
       while (read = reader.read(chunk.to_slice)) > 0
-        if payload.size + read > @max_message_size
-          @current_message.clear
-          return CloseCode::MessageTooBig
-        end
+        return CloseCode::MessageTooBig if payload.size + read > @max_message_size
         payload.write chunk.to_slice[0, read]
       end
     end
     payload.to_slice
   rescue Compress::Deflate::Error | IO::Error
-    @current_message.clear
     CloseCode::InvalidFramePayloadData
+  end
+
+  private def receive_close(payload : Bytes) : Nil
+    @current_message.clear
+    return do_close(CloseCode::NoStatusReceived, "") if payload.size < 2
+
+    code = IO::ByteFormat::NetworkEndian.decode(UInt16, payload).to_i
+    # `CloseCode.new` raises on codes above 4999.
+    return fail(CloseCode::ProtocolError) if code > 4999
+
+    do_close(CloseCode.new(code), String.new(payload + 2))
+  end
+
+  # Closes the connection with *code* because of invalid incoming data.
+  private def fail(code : CloseCode) : Nil
+    @current_message.clear
+    begin
+      close code
+    rescue IO::Error
+      # The other party is already gone.
+    end
+    @on_close.try &.call(code, "")
+  end
+
+  # Closes the connection after an outgoing message was left unfinished.
+  private def abort_connection : Nil
+    close CloseCode::InternalServerError
+  rescue IO::Error
+    # The other party is already gone.
   end
 
   private def do_close(code, message)

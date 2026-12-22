@@ -1,5 +1,5 @@
 name: websocket2
-version: 0.0.1
+version: 0.0.2
 
 description: |
   HTTP::WebSocket2: server-side HTTP::WebSocket with permessage-deflate

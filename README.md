@@ -54,6 +54,8 @@ end
 
 `ws.stream` always compresses regardless of the threshold, since the message size isn't known upfront.
 
+If the block given to `ws.stream` is left early (for example by an exception) after part of the message was sent, the connection is closed with 1011, since the message can't be completed anymore.
+
 ### Maximum message size
 
 Received text and binary messages are limited to `max_message_size` bytes (default `1_048_576`, 1 MiB). The limit applies to the payload as received and, for compressed messages, also to the decompressed size, so a small compressed message can't expand into an arbitrarily large one. A larger message closes the connection with 1009 (message too big).
@@ -89,13 +91,14 @@ end
 | Includes `permessage-deflate` | `Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover` |
 | Anything else | No extension header; the connection runs as a plain, uncompressed WebSocket |
 
-Offers that include `server_max_window_bits` or unknown parameters are not accepted. If no offer is acceptable, the connection falls back to uncompressed. `client_max_window_bits`, which browsers send, is accepted.
+Offers that include `server_max_window_bits`, unknown or duplicate parameters, or invalid parameter values are not accepted. If no offer is acceptable, the connection falls back to uncompressed. `client_max_window_bits`, which browsers send, is accepted.
 
 ## Details
 
-- Compressors for sending are not tied to a connection. They are borrowed from a shared pool for one message, then reset and returned, so the zlib state (about 270 KB each) is only needed for messages being compressed at the same time, not per connection.
+- Compressors for sending are not tied to a connection. They are borrowed from a shared pool for one message, then reset and returned, so the zlib state (about 270 KB each) is only needed for messages being compressed at the same time, not per connection. The pool keeps at most 16 idle compressors.
 - Uncompressed messages (without RSV1) are still accepted on a connection with compression enabled.
-- The connection is closed with 1007 when received data can't be decompressed, and with 1002 on unexpected RSV bits.
+- The connection is closed with 1007 when received data can't be decompressed or a text message isn't valid UTF-8, and with 1002 on protocol violations: unexpected RSV bits, unknown opcodes, frames of different messages mixed together, fragmented control frames or ones longer than 125 bytes, wrong masking, and close codes above 4999.
+- When the server closes the connection because of such data or a too big message, `on_close` is called with the code that was sent.
 - There is no client (no equivalent of `HTTP::WebSocket.new(uri)`).
 
 ## Development
@@ -106,4 +109,4 @@ crystal spec
 
 ## License
 
-Apache-2.0 (based on `HTTP::WebSocket` from the Crystal standard library)
+Apache-2.0, see [LICENSE](LICENSE). Based on `HTTP::WebSocket` from the Crystal standard library, see [NOTICE.md](NOTICE.md).

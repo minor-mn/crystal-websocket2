@@ -4,6 +4,18 @@ require "../src/websocket2"
 
 private alias Protocol = HTTP::WebSocket2::Protocol
 
+class HTTP::WebSocket2::Protocol
+  def self.compressor_pool_size
+    Deflater.pool_size
+  end
+
+  private class Deflater
+    def self.pool_size
+      @@pool.size
+    end
+  end
+end
+
 # Runs an echo server and yields a raw client socket after the handshake,
 # together with the handshake response.
 #
@@ -28,11 +40,18 @@ private def with_echo_server(extensions : String? = nil, compress_threshold : In
             else
               HTTP::WebSocket2Handler.new(max_message_size: max_message_size, &echo)
             end
+  with_server(handler, extensions) { |socket, response| yield socket, response }
+end
+
+# Runs a server and yields a raw client socket after the handshake, together
+# with the handshake response.
+private def with_server(handler, extensions : String? = nil, subprotocols : String? = nil, &)
   server = HTTP::Server.new([handler])
   address = server.bind_tcp("127.0.0.1", 0)
   spawn { server.listen }
 
   socket = TCPSocket.new("127.0.0.1", address.port)
+  socket.read_timeout = 5.seconds
   begin
     headers = HTTP::Headers{
       "Host"                  => "127.0.0.1",
@@ -42,6 +61,7 @@ private def with_echo_server(extensions : String? = nil, compress_threshold : In
       "Sec-WebSocket-Key"     => "dGhlIHNhbXBsZSBub25jZQ==",
     }
     headers["Sec-WebSocket-Extensions"] = extensions if extensions
+    headers["Sec-WebSocket-Protocol"] = subprotocols if subprotocols
     HTTP::Request.new("GET", "/", headers).to_io(socket)
     socket.flush
     response = HTTP::Client::Response.from_io(socket, ignore_body: true)
@@ -50,6 +70,48 @@ private def with_echo_server(extensions : String? = nil, compress_threshold : In
   ensure
     socket.close
     server.close
+  end
+end
+
+# Yields a client `Protocol` to send with, then expects the server to call
+# `on_close` once with *code* and *message*, to deliver no message, and to reply
+# with a close frame containing *reply* (`nil` for an empty one).
+private def expect_close(code : Int32, message = "", reply : Int32? = code, &)
+  closes = Channel({Int32, String}).new(10)
+  messages = 0
+  handler = HTTP::WebSocket2Handler.new(max_message_size: 1000) do |ws, _|
+    ws.on_message { messages += 1 }
+    ws.on_close { |close_code, close_message| closes.send({close_code.value, close_message}) }
+  end
+  with_server(handler, "permessage-deflate") do |socket, _|
+    yield Protocol.new(socket, masked: true, sync_close: false)
+
+    first, payload = read_frame(socket)
+    first.should eq(0x88)
+    (payload.empty? ? nil : close_code(payload)).should eq(reply)
+    socket.read_byte.should be_nil
+
+    select
+    when close = closes.receive
+      close.should eq({code, message})
+    when timeout(5.seconds)
+      fail "on_close wasn't called"
+    end
+    select
+    when extra = closes.receive
+      fail "on_close was called again with #{extra}"
+    else
+    end
+    messages.should eq(0)
+  end
+end
+
+# Has *count* compressed streams open at the same time.
+private def open_streams(count)
+  return if count == 0
+  Protocol.new(IO::Memory.new, compress: true).stream do |io|
+    io << "a"
+    open_streams(count - 1)
   end
 end
 
@@ -332,6 +394,198 @@ describe HTTP::WebSocket2Handler do
         first.should eq(0x88)
         close_code(payload).should eq(1009)
       end
+    end
+  end
+
+  describe "invalid offers" do
+    [
+      "permessage-deflate; client_max_window_bits=7",
+      "permessage-deflate; client_max_window_bits=16",
+      "permessage-deflate; client_max_window_bits=",
+      "permessage-deflate; client_max_window_bits=\"10",
+      "permessage-deflate; server_no_context_takeover=1",
+      "permessage-deflate; client_no_context_takeover; client_no_context_takeover",
+      "permessage-deflate; unknown",
+    ].each do |offer|
+      it "declines #{offer}" do
+        with_echo_server(offer) do |_, response|
+          response.headers.has_key?("Sec-WebSocket-Extensions").should be_false
+        end
+      end
+    end
+
+    ["8", "15", "\"10\""].each do |bits|
+      it "accepts client_max_window_bits=#{bits}" do
+        with_echo_server("permessage-deflate; client_max_window_bits=#{bits}") do |_, response|
+          response.headers["Sec-WebSocket-Extensions"].should eq(ACCEPTED)
+        end
+      end
+    end
+  end
+
+  describe "subprotocols" do
+    it "selects the first supported one" do
+      handler = HTTP::WebSocket2Handler.new(["chat", "other"]) { }
+      with_server(handler, subprotocols: "foo, chat, other") do |_, response|
+        response.headers["Sec-WebSocket-Protocol"].should eq("chat")
+      end
+    end
+
+    it "sends no header when none is supported" do
+      handler = HTTP::WebSocket2Handler.new(["chat"]) { }
+      with_server(handler, subprotocols: "foo") do |_, response|
+        response.headers.has_key?("Sec-WebSocket-Protocol").should be_false
+      end
+    end
+  end
+
+  describe "closing" do
+    it "reports the code and message sent by the client" do
+      expect_close(1000, "bye", reply: nil) do |protocol|
+        protocol.close(HTTP::WebSocket::CloseCode::NormalClosure, "bye")
+      end
+    end
+
+    it "handles a close frame in the middle of a fragmented message" do
+      expect_close(1000, "bye", reply: nil) do |protocol|
+        protocol.send("partial".to_slice, Protocol::Opcode::TEXT, Protocol::Flags::None)
+        protocol.close(HTTP::WebSocket::CloseCode::NormalClosure, "bye")
+      end
+    end
+
+    it "closes with 1002 on a close code out of range" do
+      expect_close(1002) do |protocol|
+        protocol.send(Bytes[0x13, 0x88], Protocol::Opcode::CLOSE) # 5000
+      end
+    end
+
+    it "calls on_close with 1009 on a too big message" do
+      expect_close(1009, &.send("a" * 1001))
+    end
+
+    it "calls on_close with 1007 on invalid compressed data" do
+      expect_close(1007) do |protocol|
+        protocol.send(Bytes[0xff, 0xff, 0xff, 0xff], Protocol::Opcode::TEXT, Protocol::Flags::FINAL | Protocol::Flags::RSV1)
+      end
+    end
+
+    it "closes with 1007 on invalid UTF-8 in a text message" do
+      expect_close(1007, &.send(Bytes[0xff, 0xfe], Protocol::Opcode::TEXT))
+    end
+  end
+
+  describe "invalid frames" do
+    it "closes with 1002 on a new message inside a fragmented one" do
+      expect_close(1002) do |protocol|
+        protocol.send("one".to_slice, Protocol::Opcode::TEXT, Protocol::Flags::None)
+        protocol.send("two".to_slice, Protocol::Opcode::TEXT)
+      end
+    end
+
+    it "closes with 1002 on a compressed message inside a fragmented one" do
+      expect_close(1002) do |protocol|
+        protocol.send("one".to_slice, Protocol::Opcode::TEXT, Protocol::Flags::None)
+        protocol.send("two".to_slice, Protocol::Opcode::TEXT, Protocol::Flags::FINAL | Protocol::Flags::RSV1)
+      end
+    end
+
+    it "closes with 1002 on a continuation frame without a message" do
+      expect_close(1002, &.send("a".to_slice, Protocol::Opcode::CONTINUATION))
+    end
+
+    it "closes with 1002 on a continuation frame after a complete message" do
+      with_echo_server do |socket, _|
+        protocol = Protocol.new(socket, masked: true)
+        protocol.send "one"
+        read_frame(socket).should eq({0x81_u8, "one".to_slice})
+        protocol.send("two".to_slice, Protocol::Opcode::CONTINUATION)
+        first, payload = read_frame(socket)
+        first.should eq(0x88)
+        close_code(payload).should eq(1002)
+      end
+    end
+
+    it "closes with 1002 on a control frame longer than 125 bytes" do
+      expect_close(1002, &.ping("a" * 126))
+    end
+
+    it "closes with 1002 on a fragmented control frame" do
+      expect_close(1002, &.send("a".to_slice, Protocol::Opcode::PING, Protocol::Flags::None))
+    end
+
+    it "closes with 1002 on an unknown opcode" do
+      with_echo_server do |socket, _|
+        socket.write Bytes[0x83, 0x80, 0, 0, 0, 0]
+        socket.flush
+        first, payload = read_frame(socket)
+        first.should eq(0x88)
+        close_code(payload).should eq(1002)
+      end
+    end
+
+    it "accepts a ping of 125 bytes inside a fragmented message" do
+      with_echo_server do |socket, _|
+        protocol = Protocol.new(socket, masked: true)
+        protocol.send("one".to_slice, Protocol::Opcode::TEXT, Protocol::Flags::None)
+        protocol.ping "a" * 125
+        protocol.send("two".to_slice, Protocol::Opcode::CONTINUATION)
+        read_frame(socket).should eq({0x8a_u8, ("a" * 125).to_slice})
+        read_frame(socket).should eq({0x81_u8, "onetwo".to_slice})
+      end
+    end
+  end
+
+  describe "#stream" do
+    [false, true].each do |compress|
+      it "closes with 1011 when the block raises after a frame was sent (compress: #{compress})" do
+        io = IO::Memory.new
+        ws = HTTP::WebSocket2.new(io, sync_close: false, compress: compress)
+        expect_raises(Exception, "boom") do
+          ws.stream(frame_size: 100) do |stream|
+            stream.write Random.new(1).random_bytes(100_000)
+            raise "boom"
+          end
+        end
+
+        ws.closed?.should be_true
+        io.to_slice[-4..].should eq(Bytes[0x88, 0x02, 0x03, 0xf3])
+      end
+
+      it "stays open when the block raises before anything was sent (compress: #{compress})" do
+        io = IO::Memory.new
+        ws = HTTP::WebSocket2.new(io, sync_close: false, compress: compress)
+        expect_raises(Exception, "boom") do
+          ws.stream do |stream|
+            stream << "a"
+            raise "boom"
+          end
+        end
+
+        ws.closed?.should be_false
+        ws.send "next"
+        io.to_slice.should eq(Bytes[0x81, 0x04] + "next".to_slice)
+      end
+    end
+
+    it "writes a large slice in small frames" do
+      io = IO::Memory.new
+      Protocol.new(io).stream(frame_size: 8) { |stream| stream.write Bytes.new(2_000_000) }
+      io.size.should eq(2_000_000 // 8 * 10 + 2)
+    end
+
+    it "rejects a frame size that isn't positive" do
+      expect_raises(ArgumentError) { Protocol.new(IO::Memory.new).stream(frame_size: 0) { } }
+    end
+
+    it "keeps a limited number of compressors" do
+      open_streams(40)
+      Protocol.compressor_pool_size.should eq(16)
+
+      # Pooled compressors still work.
+      io = IO::Memory.new
+      Protocol.new(io, compress: true, compress_threshold: 0).send "a" * 50
+      io.rewind
+      inflate(read_frame(io)[1]).should eq("a" * 50)
     end
   end
 
