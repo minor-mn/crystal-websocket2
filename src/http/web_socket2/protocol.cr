@@ -1,5 +1,11 @@
+# Modified copy of `http/web_socket/protocol.cr` from the Crystal standard library,
+# Copyright Manas Technology Solutions, licensed under Apache-2.0 (see LICENSE
+# and NOTICE.md). Changes: permessage-deflate, stricter frame validation, no
+# client.
+
 require "base64"
 require "compress/deflate"
+require "random/secure"
 {% if flag?(:without_openssl) %}
   require "crystal/digest/sha1"
 {% else %}
@@ -30,6 +36,19 @@ class HTTP::WebSocket2::Protocol
   MASK_BIT = 128_u8
   VERSION  = "13"
 
+  # Control frames can't carry more payload than this (RFC 6455, section 5.5).
+  MAX_CONTROL_PAYLOAD = 125
+
+  # Raised by `#receive` when the peer violates the protocol. The connection
+  # must be closed with *code*.
+  class Error < Exception
+    getter code : CloseCode
+
+    def initialize(message, @code = CloseCode::ProtocolError)
+      super(message)
+    end
+  end
+
   record PacketInfo,
     opcode : Opcode,
     size : Int32,
@@ -47,6 +66,9 @@ class HTTP::WebSocket2::Protocol
   # `#stream` always compresses, since the message size isn't known upfront.
   property compress_threshold : Int32
 
+  # Whether part of a fragmented message was sent, but not its final frame.
+  getter? unfinished_message = false
+
   def initialize(@io : IO, masked = false, @sync_close = true, @protocol : String? = nil, @compress : Bool = false, @compress_threshold : Int32 = DEFAULT_COMPRESS_THRESHOLD)
     @header = uninitialized UInt8[2]
     @mask = uninitialized UInt8[4]
@@ -54,6 +76,7 @@ class HTTP::WebSocket2::Protocol
     @opcode = Opcode::CONTINUATION
     @remaining = 0_u64
     @compressed = false
+    @receiving_fragments = false
 
     # If true, outgoing data is masked and incoming data is unmasked.
     @masked = !!masked
@@ -63,6 +86,7 @@ class HTTP::WebSocket2::Protocol
     getter? closed = false
 
     def initialize(@websocket : Protocol, binary, frame_size, @rsv1 : Bool = false)
+      raise ArgumentError.new("frame_size must be positive") unless frame_size > 0
       @opcode = binary ? Opcode::BINARY : Opcode::TEXT
       @buffer = Bytes.new(frame_size)
       @pos = 0
@@ -70,18 +94,14 @@ class HTTP::WebSocket2::Protocol
 
     def write(slice : Bytes) : Nil
       check_open
-      return if slice.empty?
 
-      count = Math.min(@buffer.size - @pos, slice.size)
-      (@buffer + @pos).copy_from(slice.to_unsafe, count)
-      @pos += count
+      until slice.empty?
+        count = Math.min(@buffer.size - @pos, slice.size)
+        (@buffer + @pos).copy_from(slice.to_unsafe, count)
+        @pos += count
+        slice += count
 
-      if @pos == @buffer.size
-        send_frame(final: false)
-      end
-
-      if count < slice.size
-        write(slice + count)
+        send_frame(final: false) if @pos == @buffer.size
       end
     end
 
@@ -152,6 +172,9 @@ class HTTP::WebSocket2::Protocol
   # connection: they are borrowed from a shared pool for the duration of one
   # message, then reset and returned.
   private class Deflater
+    # Compressors kept for reuse. Any above this are freed when released.
+    MAX_POOL_SIZE = 16
+
     @@pool = [] of Deflater
     @@mutex = Mutex.new
 
@@ -166,12 +189,16 @@ class HTTP::WebSocket2::Protocol
 
     protected setter output
 
-    # Drops the compression context and returns the compressor to the pool.
+    # Drops the compression context and returns the compressor to the pool, or
+    # frees it if the pool is full.
     def release : Nil
       @output = nil
       ret = LibZ.deflateReset(pointerof(@stream))
       raise Compress::Deflate::Error.new(ret, @stream) unless ret.ok?
-      @@mutex.synchronize { @@pool << self }
+      pooled = @@mutex.synchronize do
+        @@pool << self if @@pool.size < MAX_POOL_SIZE
+      end
+      LibZ.deflateEnd(pointerof(@stream)) unless pooled
     end
 
     def initialize
@@ -287,11 +314,15 @@ class HTTP::WebSocket2::Protocol
   end
 
   def send(data : Bytes, opcode : Opcode, flags : Flags = Flags::FINAL, flush : Bool = true) : Nil
+    @unfinished_message = !flags.final? if opcode.value < Opcode::CLOSE.value
     write_header(data.size, opcode, flags)
     write_payload(data)
     @io.flush if flush
   end
 
+  # Reads (part of) a frame into *buffer*. Raises `Error` if the peer violates
+  # the protocol. A control frame is always returned whole if *buffer* holds at
+  # least `MAX_CONTROL_PAYLOAD` bytes.
   def receive(buffer : Bytes) : PacketInfo
     if @remaining == 0
       opcode = read_header
@@ -322,8 +353,8 @@ class HTTP::WebSocket2::Protocol
   private def write_payload(data)
     return @io.write(data) unless @masked
 
-    key = Random.next_int
-    mask_array = key.unsafe_as(StaticArray(UInt8, 4))
+    mask_array = uninitialized UInt8[4]
+    Random::Secure.random_bytes(mask_array.to_slice)
     @io.write mask_array.to_slice
 
     write_masked_data(data, mask_array)
@@ -362,19 +393,19 @@ class HTTP::WebSocket2::Protocol
 
     opcode = read_opcode
     read_rsv
-    @remaining = read_size
+    size = read_size
+    check_control_frame(size) if control?
+    @remaining = size
 
     header_masked = (@header[1] & 0x80_u8) != 0_u8
 
     if @masked
       if header_masked
-        close :ProtocolError
-        raise "Protocol error: expected unmasked frame"
+        raise Error.new("Protocol error: expected unmasked frame")
       end
     else
       if !header_masked
-        close :ProtocolError
-        raise "Protocol error: expected masked frame"
+        raise Error.new("Protocol error: expected masked frame")
       end
 
       @io.read_fully(@mask.to_slice)
@@ -389,16 +420,24 @@ class HTTP::WebSocket2::Protocol
 
     parsed_opcode = Opcode.from_value?(raw_opcode)
     unless parsed_opcode
-      raise "Invalid packet opcode: #{raw_opcode}"
+      raise Error.new("Invalid packet opcode: #{raw_opcode}")
     end
 
-    if parsed_opcode == Opcode::CONTINUATION
-      @opcode
-    elsif control?
-      parsed_opcode
+    return parsed_opcode if control?
+
+    if parsed_opcode.continuation?
+      raise Error.new("Protocol error: unexpected continuation frame") unless @receiving_fragments
     else
+      raise Error.new("Protocol error: expected continuation frame") if @receiving_fragments
       @opcode = parsed_opcode
     end
+    @receiving_fragments = !final?
+    @opcode
+  end
+
+  private def check_control_frame(size)
+    raise Error.new("Protocol error: fragmented control frame") unless final?
+    raise Error.new("Protocol error: control frame too long") if size > MAX_CONTROL_PAYLOAD
   end
 
   # RSV1 marks a compressed message and is only valid on the first frame of
@@ -415,8 +454,7 @@ class HTTP::WebSocket2::Protocol
       return if rsv == 0
     end
 
-    close :ProtocolError
-    raise "Protocol error: unexpected RSV bits"
+    raise Error.new("Protocol error: unexpected RSV bits")
   end
 
   private def read_size

@@ -1,3 +1,7 @@
+# Modified copy of `http/server/handlers/websocket_handler.cr` from the Crystal standard library,
+# Copyright Manas Technology Solutions, licensed under Apache-2.0 (see LICENSE
+# and NOTICE.md). Changes: permessage-deflate negotiation.
+
 require "../web_socket2"
 
 # A handler which adds websocket functionality to an `HTTP::Server`, like
@@ -15,9 +19,6 @@ class HTTP::WebSocket2Handler
 
   # The only response ever sent for an accepted permessage-deflate offer.
   EXTENSIONS = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
-
-  # Offer parameters that are compatible with `EXTENSIONS`.
-  ACCEPTABLE_PARAMS = {"server_no_context_takeover", "client_no_context_takeover", "client_max_window_bits"}
 
   # Messages smaller than *compress_threshold* bytes are sent uncompressed
   # even when permessage-deflate was negotiated.
@@ -98,9 +99,31 @@ class HTTP::WebSocket2Handler
       value.split(',').any? do |offer|
         params = offer.split(';').map(&.strip.downcase).reject(&.empty?)
         params.shift? == "permessage-deflate" &&
-          params.all? { |param| ACCEPTABLE_PARAMS.includes?(param.partition('=')[0].strip) }
+          acceptable_params?(params)
       end
     end
+  end
+
+  # Returns `true` if all offer parameters are valid, unique and compatible
+  # with `EXTENSIONS`.
+  private def acceptable_params?(params : Array(String)) : Bool
+    names = params.map do |param|
+      name, separator, value = param.partition('=')
+      name = name.strip
+      value = separator.empty? ? nil : value.strip
+
+      case name
+      when "server_no_context_takeover", "client_no_context_takeover"
+        return false if value
+      when "client_max_window_bits"
+        # The value is optional and may be a quoted string.
+        return false if value && !value.matches?(/\A(?:(?:[89]|1[0-5])|"(?:[89]|1[0-5])")\z/)
+      else
+        return false
+      end
+      name
+    end
+    names.uniq.size == names.size
   end
 
   private def sec_websocket_protocol(request)
