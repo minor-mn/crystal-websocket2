@@ -4,7 +4,7 @@
 # client.
 
 require "base64"
-require "compress/deflate"
+require "gz/deflate"
 require "random/secure"
 {% if flag?(:without_openssl) %}
   require "crystal/digest/sha1"
@@ -172,70 +172,45 @@ class HTTP::WebSocket2::Protocol
   # connection: they are borrowed from a shared pool for the duration of one
   # message, then reset and returned.
   private class Deflater
-    # Compressors kept for reuse. Any above this are freed when released.
+    # Compressors kept for reuse. Any above this are dropped when released.
     MAX_POOL_SIZE = 16
 
     @@pool = [] of Deflater
     @@mutex = Mutex.new
 
-    @output : IO?
+    @writer : GZ::Deflate::Writer
 
     # Borrows a compressor that writes to *output*.
     def self.checkout(output : IO) : Deflater
       deflater = @@mutex.synchronize { @@pool.pop? } || new
-      deflater.output = output
+      deflater.attach(output)
       deflater
     end
 
-    protected setter output
+    protected def attach(output : IO) : Nil
+      @writer.reset(output)
+    end
 
-    # Drops the compression context and returns the compressor to the pool, or
-    # frees it if the pool is full.
+    # Drops the compression context and returns the compressor to the pool.
     def release : Nil
-      @output = nil
-      ret = LibZ.deflateReset(pointerof(@stream))
-      raise Compress::Deflate::Error.new(ret, @stream) unless ret.ok?
-      pooled = @@mutex.synchronize do
+      @writer.reset(GZ::NullIO::INSTANCE)
+      @@mutex.synchronize do
         @@pool << self if @@pool.size < MAX_POOL_SIZE
       end
-      LibZ.deflateEnd(pointerof(@stream)) unless pooled
     end
 
     def initialize
-      @buf = uninitialized UInt8[8192] # output buffer used by zlib
-      @stream = LibZ::ZStream.new
-      @stream.zalloc = LibZ::AllocFunc.new { |opaque, items, size| GC.malloc(items * size) }
-      @stream.zfree = LibZ::FreeFunc.new { |opaque, address| GC.free(address) }
-      ret = LibZ.deflateInit2(pointerof(@stream), Compress::Deflate::DEFAULT_COMPRESSION, LibZ::Z_DEFLATED,
-        -LibZ::MAX_BITS, LibZ::DEF_MEM_LEVEL, Compress::Deflate::Strategy::DEFAULT.value,
-        LibZ.zlibVersion, sizeof(LibZ::ZStream))
-      raise Compress::Deflate::Error.new(ret, @stream) unless ret.ok?
+      @writer = GZ::Deflate::Writer.new(GZ::NullIO::INSTANCE)
     end
 
     def write(slice : Bytes) : Nil
-      return if slice.empty?
-
-      @stream.avail_in = slice.size
-      @stream.next_in = slice
-      consume_output LibZ::Flush::NO_FLUSH
+      @writer.write(slice)
     end
 
     # Ends the message: everything written so far is flushed to the output,
     # followed by the `00 00 ff ff` tail.
     def sync_flush : Nil
-      @stream.avail_in = 0
-      @stream.next_in = Pointer(UInt8).null
-      consume_output LibZ::Flush::SYNC_FLUSH
-    end
-
-    private def consume_output(flush)
-      loop do
-        @stream.next_out = @buf.to_unsafe
-        @stream.avail_out = @buf.size.to_u32
-        LibZ.deflate(pointerof(@stream), flush) # no bad return value
-        @output.try &.write(@buf.to_slice[0, @buf.size - @stream.avail_out])
-        break if @stream.avail_out != 0
-      end
+      @writer.sync_flush
     end
   end
 

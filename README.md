@@ -95,7 +95,7 @@ Offers that include `server_max_window_bits`, unknown or duplicate parameters, o
 
 ## Details
 
-- Compressors for sending are not tied to a connection. They are borrowed from a shared pool for one message, then reset and returned, so the zlib state (about 270 KB each) is only needed for messages being compressed at the same time, not per connection. The pool keeps at most 16 idle compressors.
+- Compressors for sending are not tied to a connection. They are borrowed from a shared pool for one message, then reset and returned, so the deflate state (about 270 KB each) is only needed for messages being compressed at the same time, not per connection. The pool keeps at most 16 idle compressors.
 - Uncompressed messages (without RSV1) are still accepted on a connection with compression enabled.
 - The connection is closed with 1007 when received data can't be decompressed or a text message isn't valid UTF-8, and with 1002 on protocol violations: unexpected RSV bits, unknown opcodes, frames of different messages mixed together, fragmented control frames or ones longer than 125 bytes, wrong masking, and close codes above 4999.
 - When the server closes the connection because of such data or a too big message, `on_close` is called with the code that was sent.

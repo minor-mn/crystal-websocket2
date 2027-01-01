@@ -5,7 +5,7 @@
 
 require "http/server"
 require "http/web_socket"
-require "compress/deflate"
+require "gz/deflate"
 
 # Server-side copy of `HTTP::WebSocket` with permessage-deflate (RFC 7692)
 # support. Compression always runs with `server_no_context_takeover` and
@@ -275,11 +275,30 @@ class HTTP::WebSocket2
     payload
   end
 
+  private class Inflater
+    MAX_POOL_SIZE = 16
+
+    @@pool = [] of GZ::Deflate::Reader
+    @@mutex = Mutex.new
+
+    def self.open(data : Bytes, &)
+      reader = @@mutex.synchronize { @@pool.pop? } || GZ::Deflate::Reader.new(Bytes.empty)
+      reader.reset(data)
+      begin
+        yield reader
+      ensure
+        reader.reset(Bytes.empty)
+        @@mutex.synchronize do
+          @@pool << reader if @@pool.size < MAX_POOL_SIZE
+        end
+      end
+    end
+  end
+
   private def inflate_message : Bytes | CloseCode
     @current_message.write INFLATE_TAIL
-    @current_message.rewind
     payload = IO::Memory.new
-    Compress::Deflate::Reader.open(@current_message) do |reader|
+    Inflater.open(@current_message.to_slice) do |reader|
       chunk = uninitialized UInt8[4096]
       while (read = reader.read(chunk.to_slice)) > 0
         return CloseCode::MessageTooBig if payload.size + read > @max_message_size
@@ -287,7 +306,7 @@ class HTTP::WebSocket2
       end
     end
     payload.to_slice
-  rescue Compress::Deflate::Error | IO::Error
+  rescue GZ::Error | IO::Error
     CloseCode::InvalidFramePayloadData
   end
 
