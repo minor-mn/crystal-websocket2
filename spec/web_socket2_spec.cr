@@ -134,11 +134,10 @@ private def close_code(payload : Bytes) : Int32
 end
 
 private def inflate(payload : Bytes) : String
-  io = IO::Memory.new
+  io = IO::Memory.new(payload.size + 9)
   io.write payload
   io.write Bytes[0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff]
-  io.rewind
-  Compress::Deflate::Reader.open(io, &.gets_to_end)
+  String.new(GZ::Deflate.inflate(io.to_slice))
 end
 
 private ACCEPTED = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
@@ -340,6 +339,13 @@ describe HTTP::WebSocket2Handler do
         first, payload = read_frame(socket)
         first.should eq(0x88)
         close_code(payload).should eq(1007)
+      end
+
+      # Pooled inflaters recover cleanly after a corrupt stream.
+      with_echo_server("permessage-deflate") do |socket, _|
+        ws = client(socket, compress: true)
+        ws.send("still works " * 200)
+        ws.receive.should eq("still works " * 200)
       end
     end
 
